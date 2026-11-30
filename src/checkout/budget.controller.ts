@@ -166,7 +166,7 @@ export const createBudget = async (req: Request, res: Response): Promise<Respons
         type: NotificationType.ASSISTED_BUDGET_READY,
         title: `Tenés una cotización lista (#${shortBudgetId})`,
         message: `${sellerName} armó un carrito asistido por $${Number(budgetOrder.total_amount).toFixed(2)}. Revisalo y completá el pago antes de las 48 hs.`,
-        actionUrl: `/budget/${budgetOrder.id}`,
+        actionUrl: `/checkout/budget/${budgetOrder.id}`,
         metadata: {
           order_id: budgetOrder.id,
           seller_id: sellerProfile.id,
@@ -385,7 +385,7 @@ export const payBudget = async (req: Request<{ id: string }>, res: Response): Pr
         type: NotificationType.ORDER_CREATED,
         title: `Pedido #${shortOrderId} confirmado por transferencia (Stock reservado por 7 días)`,
         message: `Tu orden por $${recalculatedTotal.toFixed(2)} fue registrada y el stock quedó reservado por 7 días.`,
-        actionUrl: `/orders/${order.id}`,
+        actionUrl: `/mis-compras?orderId=${order.id}`,
         metadata: {
           order_id: order.id,
           total_amount: recalculatedTotal,
@@ -541,7 +541,7 @@ export const mercadopagoWebhookHandler = async (req: Request, res: Response): Pr
             type: NotificationType.PAYMENT_ACTION_REQUIRED,
             title: 'Tu pago no pudo procesarse',
             message: `El pago de tu pedido #${failedOrder.id.slice(0, 8).toUpperCase()} fue rechazado. Reintenta con otro medio de pago.`,
-            actionUrl: `/orders/${failedOrder.id}`,
+            actionUrl: `/mis-compras?orderId=${failedOrder.id}`,
             metadata: {
               order_id: failedOrder.id,
               gateway: 'MP',
@@ -721,7 +721,7 @@ export const mercadopagoWebhookHandler = async (req: Request, res: Response): Pr
             type: NotificationType.ORDER_PAID,
             title: '¡Pago aprobado!',
             message: `Confirmamos el pago de tu pedido #${approvedOrder.id.slice(0, 8).toUpperCase()} por $${Number(approvedOrder.total_amount).toFixed(2)}. Ya estamos preparando tu compra.`,
-            actionUrl: `/orders/${approvedOrder.id}`,
+            actionUrl: `/mis-compras?orderId=${approvedOrder.id}`,
             metadata: {
               order_id: approvedOrder.id,
               amount: Number(approvedOrder.total_amount),
