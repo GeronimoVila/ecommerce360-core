@@ -23,6 +23,7 @@ import { initMediaCleanupJob } from './jobs/mediaCleanup.job';
 import notificationsRoutes from './notifications/notifications.routes';
 import couponsRoutes from './coupons/coupons.routes';
 import storefrontRoutes from './storefront/storefront.routes';
+import settingsRoutes from './settings/settings.routes';
 
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
 
@@ -89,6 +90,7 @@ app.use('/api/v1/media', mediaRoutes);
 app.use('/api/v1/notifications', notificationsRoutes);
 app.use('/api/v1/coupons', couponsRoutes);
 app.use('/api/v1/storefront', storefrontRoutes);
+app.use('/api/v1/settings', settingsRoutes);
 
 app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({ status: "Core Engine Operativo", version: "1.0.1" });

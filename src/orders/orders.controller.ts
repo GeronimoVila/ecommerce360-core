@@ -8,6 +8,39 @@ const VALID_ORDER_STATUSES: OrderStatus[] = ['PENDING', 'BUDGET', 'PAID', 'SHIPP
 const CONFIRMED_SALES_STATUSES: OrderStatus[] = ['PAID', 'SHIPPED', 'DELIVERED'];
 const SELLER_VISIBLE_STATUSES: OrderStatus[] = ['PENDING', 'PAID', 'SHIPPED', 'DELIVERED'];
 
+export type ShipmentLogisticsStatus = 'PENDING_SCHEDULE' | 'SCHEDULED' | 'IN_TRANSIT' | 'DELIVERED';
+
+interface DeliveryScheduleData {
+    status: ShipmentLogisticsStatus;
+    scheduled_date: string | null;
+    time_slot: string | null;
+    driver_name: string | null;
+    internal_note: string | null;
+    coordinated_at: string | null;
+    coordinated_by: string | null;
+    delivered_at?: string | null;
+}
+
+function resolveShipmentLogisticsStatus(
+    orderStatus: OrderStatus,
+    shippingObj: Record<string, any>
+): ShipmentLogisticsStatus {
+    const scheduleStatus = shippingObj?.delivery_schedule?.status;
+    if (orderStatus === 'DELIVERED' || scheduleStatus === 'DELIVERED') {
+        return 'DELIVERED';
+    }
+    if (orderStatus === 'SHIPPED' || scheduleStatus === 'IN_TRANSIT') {
+        return 'IN_TRANSIT';
+    }
+    if (
+        scheduleStatus === 'SCHEDULED' ||
+        (shippingObj?.delivery_schedule?.scheduled_date && shippingObj?.delivery_schedule?.time_slot)
+    ) {
+        return 'SCHEDULED';
+    }
+    return 'PENDING_SCHEDULE';
+}
+
 const SELLER_ALLOWED_TRANSITIONS: Partial<Record<OrderStatus, OrderStatus[]>> = {
     PAID: ['SHIPPED', 'DELIVERED'],
     SHIPPED: ['DELIVERED']
@@ -343,6 +376,447 @@ export const getManageableOrders = async (req: Request, res: Response): Promise<
     }
 };
 
+export const getHomeDeliveryShipments = async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = req.user?.sub;
+        const userRole = req.user?.role;
+
+        if (!userId || (userRole !== 'ADMIN' && userRole !== 'LOGISTICS')) {
+            res.status(403).json({ error: 'Permisos insuficientes para acceder a logística.' });
+            return;
+        }
+
+        const logisticsStatusFilter =
+            typeof req.query.logistics_status === 'string'
+                ? req.query.logistics_status.toUpperCase()
+                : 'ALL';
+        const zoneFilter = typeof req.query.zone === 'string' ? req.query.zone.trim().toLowerCase() : '';
+        const scheduledDateFilter =
+            typeof req.query.scheduled_date === 'string' ? req.query.scheduled_date.trim() : '';
+        const searchFilter = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+        const includeUnpaid = req.query.include_unpaid === 'true';
+
+        const allowedOrderStatuses: OrderStatus[] = includeUnpaid
+            ? ['PENDING', 'PAID', 'SHIPPED', 'DELIVERED']
+            : ['PAID', 'SHIPPED', 'DELIVERED'];
+
+        const orders = await prismaGlobal.order.findMany({
+            where: {
+                status: { in: allowedOrderStatuses },
+                shipping_address: {
+                    path: ['deliveryType'],
+                    equals: 'SHIPPING',
+                },
+            },
+            select: {
+                id: true,
+                status: true,
+                total_amount: true,
+                payment_method: true,
+                shipping_cp: true,
+                shipping_address: true,
+                created_at: true,
+                updated_at: true,
+                customer: {
+                    select: {
+                        id: true,
+                        dni: true,
+                        first_name: true,
+                        last_name: true,
+                        phone: true,
+                        user: { select: { email: true } },
+                    },
+                },
+                seller: {
+                    select: {
+                        id: true,
+                        first_name: true,
+                        last_name: true,
+                        ref_code: true,
+                    },
+                },
+                items: {
+                    select: {
+                        id: true,
+                        quantity: true,
+                        unit_price: true,
+                        product: {
+                            select: {
+                                id: true,
+                                sku: true,
+                                name: true,
+                                is_combo: true,
+                                images: {
+                                    where: { is_primary: true },
+                                    take: 1,
+                                    select: { url: true },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            orderBy: { created_at: 'desc' },
+        });
+
+        const zonesSet = new Set<string>();
+        const kpis = {
+            pending_schedule: 0,
+            scheduled: 0,
+            in_transit: 0,
+            delivered: 0,
+            total: 0,
+        };
+
+        const enriched = orders.map((order) => {
+            const rawShipping =
+                order.shipping_address &&
+                typeof order.shipping_address === 'object' &&
+                !Array.isArray(order.shipping_address)
+                    ? (order.shipping_address as Record<string, any>)
+                    : {};
+
+            const addr = rawShipping.address || {};
+            const contact = rawShipping.contact || {};
+            const schedule: DeliveryScheduleData = {
+                status: resolveShipmentLogisticsStatus(order.status, rawShipping),
+                scheduled_date: rawShipping.delivery_schedule?.scheduled_date || null,
+                time_slot: rawShipping.delivery_schedule?.time_slot || null,
+                driver_name: rawShipping.delivery_schedule?.driver_name || null,
+                internal_note: rawShipping.delivery_schedule?.internal_note || null,
+                coordinated_at: rawShipping.delivery_schedule?.coordinated_at || null,
+                coordinated_by: rawShipping.delivery_schedule?.coordinated_by || null,
+                delivered_at: rawShipping.delivery_schedule?.delivered_at || null,
+            };
+
+            const city = String(addr.city || '').trim();
+            if (city) {
+                zonesSet.add(city);
+            }
+
+            kpis.total += 1;
+            if (schedule.status === 'PENDING_SCHEDULE') kpis.pending_schedule += 1;
+            else if (schedule.status === 'SCHEDULED') kpis.scheduled += 1;
+            else if (schedule.status === 'IN_TRANSIT') kpis.in_transit += 1;
+            else if (schedule.status === 'DELIVERED') kpis.delivered += 1;
+
+            const customerName =
+                `${contact.firstName || order.customer?.first_name || ''} ${
+                    contact.lastName || order.customer?.last_name || ''
+                }`.trim() ||
+                order.customer?.user?.email ||
+                'Cliente';
+
+            const customerPhone = String(contact.phone || order.customer?.phone || '').trim();
+            const customerEmail = String(contact.email || order.customer?.user?.email || '').trim();
+            const customerDni = String(contact.dni || order.customer?.dni || '').trim();
+
+            return {
+                id: order.id,
+                order_number: order.id.slice(0, 8).toUpperCase(),
+                order_status: order.status,
+                payment_method: order.payment_method,
+                total_amount: Number(order.total_amount),
+                created_at: order.created_at,
+                updated_at: order.updated_at,
+                logistics_status: schedule.status,
+                delivery_schedule: schedule,
+                recipient: {
+                    name: customerName,
+                    phone: customerPhone || null,
+                    email: customerEmail || null,
+                    dni: customerDni || null,
+                },
+                address: {
+                    street: addr.street || '',
+                    streetNumber: addr.streetNumber || '',
+                    floorApartment: addr.floorApartment || null,
+                    city,
+                    province: addr.province || '',
+                    postalCode: addr.postalCode || order.shipping_cp || '',
+                    preferredTimeSlot: addr.preferredTimeSlot || 'INDISTINTO',
+                    notes: addr.notes || null,
+                },
+                advisor: order.seller
+                    ? {
+                          name: `${order.seller.first_name} ${order.seller.last_name}`.trim(),
+                          ref_code: order.seller.ref_code,
+                      }
+                    : null,
+                items: order.items.map((item) => ({
+                    id: item.id,
+                    sku: item.product?.sku || 'N/A',
+                    name: item.product?.name || 'Producto',
+                    is_combo: item.product?.is_combo || false,
+                    image_url: item.product?.images?.[0]?.url || null,
+                    quantity: item.quantity,
+                    unit_price: Number(item.unit_price),
+                })),
+            };
+        });
+
+        const filtered = enriched.filter((item) => {
+            if (logisticsStatusFilter !== 'ALL' && item.logistics_status !== logisticsStatusFilter) {
+                return false;
+            }
+            if (zoneFilter && item.address.city.toLowerCase() !== zoneFilter) {
+                return false;
+            }
+            if (scheduledDateFilter && item.delivery_schedule.scheduled_date !== scheduledDateFilter) {
+                return false;
+            }
+            if (searchFilter) {
+                const haystack = [
+                    item.order_number,
+                    item.recipient.name,
+                    item.recipient.phone || '',
+                    item.recipient.dni || '',
+                    item.address.street,
+                    item.address.city,
+                    item.address.postalCode,
+                    ...item.items.map((i) => `${i.name} ${i.sku}`),
+                ]
+                    .join(' ')
+                    .toLowerCase();
+
+                if (!haystack.includes(searchFilter)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+
+        res.status(200).json({
+            success: true,
+            kpis,
+            zones: Array.from(zonesSet).sort((a, b) => a.localeCompare(b, 'es')),
+            data: filtered,
+        });
+    } catch (error: any) {
+        console.error('[OrdersController.getHomeDeliveryShipments] Error crítico:', error.message);
+        res.status(500).json({ error: 'Error interno al consultar los envíos a domicilio.' });
+    }
+};
+
+export const updateShipmentSchedule = async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = req.user?.sub;
+        const userRole = req.user?.role;
+        const orderId = req.params.id as string;
+
+        if (!userId || (userRole !== 'ADMIN' && userRole !== 'LOGISTICS')) {
+            res.status(403).json({ error: 'Permisos insuficientes para coordinar envíos.' });
+            return;
+        }
+
+        if (!UUID_REGEX.test(orderId)) {
+            res.status(400).json({ error: 'Identificador de orden inválido.' });
+            return;
+        }
+
+        const {
+            scheduled_date,
+            time_slot,
+            driver_name,
+            internal_note,
+            logistics_status,
+            notify_customer = true,
+        } = req.body as {
+            scheduled_date?: string | null;
+            time_slot?: string | null;
+            driver_name?: string | null;
+            internal_note?: string | null;
+            logistics_status?: ShipmentLogisticsStatus;
+            notify_customer?: boolean;
+        };
+
+        const order = await prismaGlobal.order.findUnique({
+            where: { id: orderId },
+            select: {
+                id: true,
+                status: true,
+                shipping_address: true,
+                customer: { select: { user_id: true } },
+            },
+        });
+
+        if (!order) {
+            res.status(404).json({ error: 'Orden no encontrada.' });
+            return;
+        }
+
+        if (order.status === 'CANCELED' || order.status === 'BUDGET') {
+            res.status(400).json({ error: 'No se puede programar envío para una orden cancelada o presupuestada.' });
+            return;
+        }
+
+        const rawShipping =
+            order.shipping_address &&
+            typeof order.shipping_address === 'object' &&
+            !Array.isArray(order.shipping_address)
+                ? (order.shipping_address as Record<string, any>)
+                : {};
+
+        if (rawShipping.deliveryType !== 'SHIPPING') {
+            res.status(400).json({ error: 'Esta orden no corresponde a envío a domicilio.' });
+            return;
+        }
+
+        const prevSchedule = rawShipping.delivery_schedule || {};
+        const nextDate =
+            scheduled_date !== undefined
+                ? scheduled_date
+                    ? String(scheduled_date).trim()
+                    : null
+                : prevSchedule.scheduled_date || null;
+
+        const nextSlot =
+            time_slot !== undefined
+                ? time_slot
+                    ? String(time_slot).trim()
+                    : null
+                : prevSchedule.time_slot || null;
+
+        const validLogisticsStatuses: ShipmentLogisticsStatus[] = [
+            'PENDING_SCHEDULE',
+            'SCHEDULED',
+            'IN_TRANSIT',
+            'DELIVERED',
+        ];
+
+        let resolvedLogisticsStatus: ShipmentLogisticsStatus = resolveShipmentLogisticsStatus(
+            order.status,
+            rawShipping
+        );
+
+        if (logistics_status && validLogisticsStatuses.includes(logistics_status)) {
+            resolvedLogisticsStatus = logistics_status;
+        } else if (nextDate && nextSlot && resolvedLogisticsStatus === 'PENDING_SCHEDULE') {
+            resolvedLogisticsStatus = 'SCHEDULED';
+        }
+
+        if (resolvedLogisticsStatus === 'SCHEDULED' && (!nextDate || !nextSlot)) {
+            res.status(400).json({
+                error: 'Para programar el envío debes indicar fecha de entrega y franja horaria.',
+            });
+            return;
+        }
+
+        const nextSchedule: DeliveryScheduleData = {
+            status: resolvedLogisticsStatus,
+            scheduled_date: nextDate,
+            time_slot: nextSlot,
+            driver_name:
+                driver_name !== undefined
+                    ? driver_name
+                        ? String(driver_name).trim().slice(0, 100)
+                        : null
+                    : prevSchedule.driver_name || null,
+            internal_note:
+                internal_note !== undefined
+                    ? internal_note
+                        ? String(internal_note).trim().slice(0, 400)
+                        : null
+                    : prevSchedule.internal_note || null,
+            coordinated_at: new Date().toISOString(),
+            coordinated_by: userId,
+            delivered_at:
+                resolvedLogisticsStatus === 'DELIVERED'
+                    ? prevSchedule.delivered_at || new Date().toISOString()
+                    : null,
+        };
+
+        let nextOrderStatus: OrderStatus = order.status;
+        if (resolvedLogisticsStatus === 'IN_TRANSIT' && order.status === 'PAID') {
+            nextOrderStatus = 'SHIPPED';
+        } else if (
+            resolvedLogisticsStatus === 'DELIVERED' &&
+            (order.status === 'PAID' || order.status === 'SHIPPED')
+        ) {
+            nextOrderStatus = 'DELIVERED';
+        } else if (
+            (resolvedLogisticsStatus === 'SCHEDULED' || resolvedLogisticsStatus === 'PENDING_SCHEDULE') &&
+            order.status === 'SHIPPED'
+        ) {
+            nextOrderStatus = 'PAID';
+        }
+
+        await prismaGlobal.order.update({
+            where: { id: orderId },
+            data: {
+                status: nextOrderStatus,
+                shipping_address: {
+                    ...rawShipping,
+                    delivery_schedule: nextSchedule,
+                },
+            },
+        });
+
+        const shortOrderId = order.id.slice(0, 8).toUpperCase();
+
+        if (notify_customer && order.customer?.user_id) {
+            const formattedDate = nextDate
+                ? nextDate.split('-').reverse().join('/')
+                : '';
+
+            if (resolvedLogisticsStatus === 'SCHEDULED' && nextDate && nextSlot) {
+                await NotificationsService.notify({
+                    userId: order.customer.user_id,
+                    role: Role.CUSTOMER,
+                    type: NotificationType.ORDER_OUT_FOR_DELIVERY,
+                    title: `Envío programado para tu pedido #${shortOrderId}`,
+                    message: `Coordinamos la entrega de tu pedido para el ${formattedDate} en la franja de ${nextSlot} hs.`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
+                    metadata: {
+                        order_id: order.id,
+                        scheduled_date: nextDate,
+                        time_slot: nextSlot,
+                    },
+                    dedupKey: `shipment_scheduled:${order.id}:${nextDate}:${nextSlot}`,
+                });
+            } else if (resolvedLogisticsStatus === 'IN_TRANSIT') {
+                await NotificationsService.notify({
+                    userId: order.customer.user_id,
+                    role: Role.CUSTOMER,
+                    type: NotificationType.ORDER_OUT_FOR_DELIVERY,
+                    title: '¡Tu pedido está en camino!',
+                    message: `Nuestro transporte salió con tu pedido #${shortOrderId}${
+                        nextSlot ? ` (franja estimada ${nextSlot} hs)` : ''
+                    }.`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
+                    metadata: { order_id: order.id },
+                    dedupKey: `order_shipped:${order.id}`,
+                });
+            } else if (resolvedLogisticsStatus === 'DELIVERED') {
+                await NotificationsService.notify({
+                    userId: order.customer.user_id,
+                    role: Role.CUSTOMER,
+                    type: NotificationType.ORDER_DELIVERED,
+                    title: '¡Pedido entregado!',
+                    message: `Tu pedido #${shortOrderId} fue entregado con éxito. ¡Gracias por tu compra!`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
+                    metadata: { order_id: order.id },
+                    dedupKey: `order_delivered:${order.id}`,
+                });
+            }
+        }
+
+        res.status(200).json({
+            success: true,
+            message: 'Programación de envío actualizada con éxito.',
+            data: {
+                id: orderId,
+                order_status: nextOrderStatus,
+                logistics_status: resolvedLogisticsStatus,
+                delivery_schedule: nextSchedule,
+            },
+        });
+    } catch (error: any) {
+        console.error('[OrdersController.updateShipmentSchedule] Error crítico:', error.message);
+        res.status(500).json({ error: 'Error interno al programar el envío.' });
+    }
+};
+
 export const updateOrderStatus = async (req: Request, res: Response): Promise<void> => {
     try {
         const userId = req.user?.sub;
@@ -665,7 +1139,7 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
                     type: NotificationType.ORDER_PAID,
                     title: '¡Pago aprobado!',
                     message: `Confirmamos el pago de tu pedido #${shortOrderId} por $${Number(order.total_amount).toFixed(2)}. Ya estamos preparando tu compra.`,
-                    actionUrl: `/orders/${order.id}`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
                     metadata: {
                         order_id: order.id,
                         amount: Number(order.total_amount),
@@ -700,7 +1174,7 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
                     type: NotificationType.ORDER_OUT_FOR_DELIVERY,
                     title: '¡Tu pedido está en camino!',
                     message: `Tu pedido #${shortOrderId} ya fue despachado y está en reparto.`,
-                    actionUrl: `/orders/${order.id}`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
                     metadata: { order_id: order.id },
                     dedupKey: `order_shipped:${order.id}`
                 });
@@ -711,7 +1185,7 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
                     type: NotificationType.ORDER_DELIVERED,
                     title: '¡Pedido entregado!',
                     message: `Tu pedido #${shortOrderId} fue entregado con éxito. ¡Gracias por tu compra!`,
-                    actionUrl: `/orders/${order.id}`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
                     metadata: { order_id: order.id },
                     dedupKey: `order_delivered:${order.id}`
                 });
@@ -724,7 +1198,7 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
                     message: wasPaidOrShipped
                         ? `Tu pedido #${shortOrderId} fue cancelado. Si corresponde un reembolso, nuestro equipo gestionará la devolución.`
                         : `Tu pedido #${shortOrderId} fue cancelado por falta de acreditación o disponibilidad.`,
-                    actionUrl: `/orders/${order.id}`,
+                    actionUrl: `/mis-compras?orderId=${order.id}`,
                     metadata: {
                         order_id: order.id,
                         previous_status: order.status
@@ -813,7 +1287,7 @@ export const reportShippingIssue = async (req: Request, res: Response): Promise<
                 type: NotificationType.SHIPPING_ISSUE,
                 title: 'Incidencia en la entrega de tu pedido',
                 message: `Pedido #${order.id.slice(0, 8).toUpperCase()}: ${reason}`,
-                actionUrl: `/orders/${order.id}`,
+                actionUrl: `/mis-compras?orderId=${order.id}`,
                 metadata: {
                     order_id: order.id,
                     reason

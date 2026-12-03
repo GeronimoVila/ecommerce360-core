@@ -66,6 +66,33 @@ enum BannerLinkType {
   OFFERS
 }
 
+enum SupplierPaymentTerm {
+  ADVANCE
+  CASH_ON_DELIVERY
+  DAYS_15
+  DAYS_30
+  DAYS_60
+  CUSTOM
+}
+
+enum SupplierPaymentStatus {
+  PAID
+  PENDING
+  OVERDUE
+}
+
+enum SupplierDeliveryStatus {
+  PENDING
+  DELIVERED
+}
+
+enum AttributeDataType {
+  TEXT
+  NUMBER
+  BOOLEAN
+  SELECT
+}
+
 model User {
   id            String  @id @default(uuid()) @db.Uuid
   role          Role    @default(CUSTOMER)
@@ -119,33 +146,34 @@ model SellerProfile {
 }
 
 model Product {
-  id                 String                 @id @default(uuid()) @db.Uuid
-  sku                String                 @unique
-  name               String                 @unique
-  description         String?                @db.Text
+  id                  String                  @id @default(uuid()) @db.Uuid
+  sku                 String                  @unique
+  name                String                  @unique
+  description         String?                 @db.Text
   technical_specs     Json?
-  purchase_cost      Decimal                @default(0) @db.Decimal(10, 2)
-  vat_rate           Decimal                @default(21) @db.Decimal(5, 2)
-  profit_margin      Decimal                @default(0) @db.Decimal(5, 2)
-  base_price         Decimal                @db.Decimal(10, 2)
-  physical_stock     Int                    @default(0)
-  reserved_stock     Int                    @default(0)
-  version            Int                    @default(1)
-  is_combo           Boolean                @default(false)
-  commission_rate    Decimal                @db.Decimal(5, 2)
-  is_active          Boolean                @default(true)
-  category_id        String                 @db.Uuid
-  category           Category               @relation(fields: [category_id], references: [id], onDelete: Restrict)
-  payment_rules      PaymentRule[]
-  combos_where_part  ComboItem[]            @relation("ComboPart")
-  combo_parts        ComboItem[]            @relation("ComboParent")
-  order_items        OrderItem[]
-  supplier_purchases SupplierPurchaseItem[]
-  images             ProductImage[]
-  low_stock_threshold Int                   @default(5)
-  low_stock_alerted   Boolean               @default(false)
-  is_featured         Boolean               @default(false)
-  featured_order      Int                   @default(0)
+  purchase_cost       Decimal                 @default(0) @db.Decimal(10, 2)
+  vat_rate            Decimal                 @default(21) @db.Decimal(5, 2)
+  profit_margin       Decimal                 @default(0) @db.Decimal(5, 2)
+  base_price          Decimal                 @db.Decimal(10, 2)
+  physical_stock      Int                     @default(0)
+  reserved_stock      Int                     @default(0)
+  version             Int                     @default(1)
+  is_combo            Boolean                 @default(false)
+  commission_rate     Decimal                 @db.Decimal(5, 2)
+  is_active           Boolean                 @default(true)
+  category_id         String                  @db.Uuid
+  category            Category                @relation(fields: [category_id], references: [id], onDelete: Restrict)
+  payment_rules       PaymentRule[]
+  combos_where_part   ComboItem[]             @relation("ComboPart")
+  combo_parts         ComboItem[]             @relation("ComboParent")
+  order_items         OrderItem[]
+  supplier_purchases  SupplierPurchaseItem[]
+  supplier_folders    SupplierFolderProduct[]
+  images              ProductImage[]
+  low_stock_threshold Int                     @default(5)
+  low_stock_alerted   Boolean                 @default(false)
+  is_featured         Boolean                 @default(false)
+  featured_order      Int                     @default(0)
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
@@ -217,6 +245,7 @@ model Payout {
   seller_id       String   @db.Uuid
   total_amount    Decimal  @db.Decimal(10, 2)
   transaction_ref String   @unique
+  document_url    String?  @db.Text
   status          String   @default("COMPLETED")
   created_at      DateTime @default(now())
 
@@ -257,10 +286,11 @@ model Category {
   depth     Int      @default(0)
   is_active Boolean  @default(true)
 
-  parent        Category?     @relation("CategoryTree", fields: [parent_id], references: [id], onDelete: Restrict)
-  children      Category[]    @relation("CategoryTree")
+  parent        Category?           @relation("CategoryTree", fields: [parent_id], references: [id], onDelete: Restrict)
+  children      Category[]          @relation("CategoryTree")
   products      Product[]
   payment_rules PaymentRule[]
+  attributes    CategoryAttribute[]
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
@@ -268,6 +298,28 @@ model Category {
   @@index([parent_id])
   @@index([path])
   @@map("categories")
+}
+
+model CategoryAttribute {
+  id            String            @id @default(uuid()) @db.Uuid
+  category_id   String            @db.Uuid
+  name          String            @db.VarChar(80)
+  key           String            @db.VarChar(80)
+  data_type     AttributeDataType @default(TEXT)
+  unit          String?           @db.VarChar(20)
+  options       String[]          @default([])
+  is_filterable Boolean           @default(true)
+  is_required   Boolean           @default(false)
+  display_order Int               @default(0)
+
+  category Category @relation(fields: [category_id], references: [id], onDelete: Cascade)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@unique([category_id, key])
+  @@index([category_id, display_order])
+  @@map("category_attributes")
 }
 
 model PaymentRule {
@@ -293,38 +345,97 @@ model PaymentRule {
 }
 
 model Supplier {
-  id         String   @id @default(uuid()) @db.Uuid
-  name       String   @unique
-  tax_id     String?
-  email      String?
-  phone      String?
-  created_at DateTime @default(now())
-  updated_at DateTime @updatedAt
+  id                   String              @id @default(uuid()) @db.Uuid
+  name                 String              @unique
+  tax_id               String?
+  contact_name         String?
+  email                String?
+  phone                String?
+  default_payment_term SupplierPaymentTerm @default(DAYS_30)
+  default_credit_days  Int?                @default(30)
+  notes                String?             @db.Text
+  is_active            Boolean             @default(true)
+  created_at           DateTime            @default(now())
+  updated_at           DateTime            @updatedAt
 
+  folders   SupplierFolder[]
   purchases SupplierPurchase[]
 
   @@map("suppliers")
 }
 
+model SupplierFolder {
+  id          String   @id @default(uuid()) @db.Uuid
+  supplier_id String   @db.Uuid
+  name        String   @db.VarChar(120)
+  brands      String?  @db.VarChar(200)
+  description String?  @db.Text
+  color       String?  @default("indigo") @db.VarChar(30)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  supplier  Supplier                @relation(fields: [supplier_id], references: [id], onDelete: Cascade)
+  products  SupplierFolderProduct[]
+  purchases SupplierPurchase[]
+
+  @@unique([supplier_id, name])
+  @@index([supplier_id])
+  @@map("supplier_folders")
+}
+
+model SupplierFolderProduct {
+  folder_id  String   @db.Uuid
+  product_id String   @db.Uuid
+  notes      String?  @db.VarChar(200)
+  added_at   DateTime @default(now())
+
+  folder  SupplierFolder @relation(fields: [folder_id], references: [id], onDelete: Cascade)
+  product Product        @relation(fields: [product_id], references: [id], onDelete: Cascade)
+
+  @@id([folder_id, product_id])
+  @@index([product_id])
+  @@map("supplier_folder_products")
+}
+
 model SupplierPurchase {
-  id                 String   @id @default(uuid()) @db.Uuid
-  provider_name      String?  @db.VarChar(150)
-  supplier_id        String?  @db.Uuid
-  reference_document String?  @db.VarChar(100)
-  created_at         DateTime @default(now())
+  id                 String                 @id @default(uuid()) @db.Uuid
+  provider_name      String?                @db.VarChar(150)
+  supplier_id        String?                @db.Uuid
+  folder_id          String?                @db.Uuid
+  reference_document String?                @db.VarChar(100)
+  invoice_number     String?                @db.VarChar(100)
+  document_url       String?                @db.Text
+  purchase_date      DateTime               @default(now())
+  delivery_date      DateTime?
+  delivery_status    SupplierDeliveryStatus @default(DELIVERED)
+  payment_term       SupplierPaymentTerm    @default(DAYS_30)
+  payment_due_date   DateTime?
+  payment_date       DateTime?
+  payment_status     SupplierPaymentStatus  @default(PENDING)
+  total_amount       Decimal                @default(0) @db.Decimal(12, 2)
+  notes              String?                @db.Text
+  stock_applied      Boolean                @default(true)
+  created_at         DateTime               @default(now())
+  updated_at         DateTime               @default(now()) @updatedAt
 
   supplier Supplier?              @relation(fields: [supplier_id], references: [id], onDelete: SetNull)
+  folder   SupplierFolder?        @relation(fields: [folder_id], references: [id], onDelete: SetNull)
   items    SupplierPurchaseItem[]
 
+  @@index([supplier_id])
+  @@index([folder_id])
+  @@index([payment_status, payment_due_date])
+  @@index([delivery_status])
   @@map("supplier_purchases")
 }
 
 model SupplierPurchaseItem {
-  id          String @id @default(uuid()) @db.Uuid
-  purchase_id String @db.Uuid
-  product_id  String @db.Uuid
+  id          String  @id @default(uuid()) @db.Uuid
+  purchase_id String  @db.Uuid
+  product_id  String  @db.Uuid
 
   quantity_added Int
+  unit_cost      Decimal @default(0) @db.Decimal(10, 2)
   stock_before   Int
   stock_after    Int
 
@@ -449,4 +560,16 @@ model StorefrontBanner {
 
   @@index([is_active, position])
   @@map("storefront_banners")
+}
+
+model StoreSettings {
+  id                        String   @id @default("DEFAULT_STORE") @db.VarChar(64)
+  seller_schedule_enabled   Boolean  @default(false)
+  seller_schedule_timezone  String   @default("America/Argentina/Buenos_Aires") @db.VarChar(64)
+  seller_schedule_days      Int[]    @default([1, 2, 3, 4, 5, 6])
+  seller_schedule_start     String   @default("08:30") @db.VarChar(5)
+  seller_schedule_end       String   @default("20:30") @db.VarChar(5)
+  updated_at                DateTime @updatedAt
+
+  @@map("store_settings")
 }

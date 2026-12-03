@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { BannerLinkType } from '@prisma/client';
 import { prismaGlobal } from '../config/prisma';
 import { R2Service } from '../media/r2.service';
-import { RedisService } from '../redis/redis.service';
+import { RedisService, ShippingScheduleConfig } from '../redis/redis.service';
 import { PricingEngine } from '../products/pricing.engine';
 import { triggerB2CRevalidation } from '../utils/revalidate.util';
 
@@ -370,5 +370,56 @@ export const syncFeaturedProducts = async (req: Request, res: Response): Promise
   } catch (error) {
     console.error('[StorefrontController.syncFeaturedProducts] Error:', error);
     res.status(500).json({ error: 'Error al sincronizar productos destacados.' });
+  }
+};
+
+export const getShippingScheduleConfig = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const config = await RedisService.getShippingScheduleConfig();
+    res.status(200).json({
+      success: true,
+      config,
+    });
+  } catch (error) {
+    console.error('[StorefrontController.getShippingScheduleConfig] Error:', error);
+    res.status(500).json({ error: 'Error al obtener la configuración de horarios de envío.' });
+  }
+};
+
+export const updateShippingScheduleConfig = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { working_days, start_hour, end_hour, time_slots, operational_note } =
+      req.body as Partial<ShippingScheduleConfig>;
+
+    if (!working_days || !String(working_days).trim()) {
+      res.status(400).json({ error: 'Los días hábiles de reparto son obligatorios.' });
+      return;
+    }
+
+    if (!start_hour || !end_hour) {
+      res.status(400).json({ error: 'Debes indicar la franja horaria de inicio y fin.' });
+      return;
+    }
+
+    const cleanedSlots = Array.isArray(time_slots)
+      ? time_slots.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+
+    const saved = await RedisService.setShippingScheduleConfig({
+      working_days: String(working_days).trim().slice(0, 100),
+      start_hour: String(start_hour).trim().slice(0, 10),
+      end_hour: String(end_hour).trim().slice(0, 10),
+      time_slots: cleanedSlots,
+      operational_note: operational_note ? String(operational_note).trim().slice(0, 400) : '',
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Configuración de horarios de envío actualizada.',
+      config: saved,
+    });
+  } catch (error) {
+    console.error('[StorefrontController.updateShippingScheduleConfig] Error:', error);
+    res.status(500).json({ error: 'Error al guardar la configuración de horarios de envío.' });
   }
 };

@@ -1,6 +1,10 @@
 import { Request, Response } from 'express';
 import { CommissionStatus, NotificationType, Role } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import { NotificationsService } from '../notifications/notifications.service';
+import { R2Service } from '../media/r2.service';
+
+const MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024;
 
 export const getAvailableCommissions = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -59,7 +63,7 @@ export const getAvailableCommissions = async (req: Request, res: Response): Prom
 };
 
 export const liquidateCommissions = async (req: Request, res: Response): Promise<void> => {
-  const { seller_id, transaction_ref, commission_ids } = req.body;
+  const { seller_id, transaction_ref, commission_ids, document_url } = req.body;
 
   if (!seller_id || !transaction_ref || !commission_ids || !Array.isArray(commission_ids)) {
     res.status(400).json({ error: 'Datos inválidos para la liquidación.' });
@@ -86,7 +90,8 @@ export const liquidateCommissions = async (req: Request, res: Response): Promise
         data: {
           seller_id,
           total_amount: totalAmount,
-          transaction_ref,
+          transaction_ref: transaction_ref.trim(),
+          document_url: typeof document_url === 'string' && document_url.trim() ? document_url.trim() : null,
           status: 'COMPLETED',
         },
       });
@@ -123,12 +128,17 @@ export const liquidateCommissions = async (req: Request, res: Response): Promise
           payout_id: result.id,
           amount: Number(result.total_amount),
           transaction_ref,
+          document_url: result.document_url || null,
         },
         dedupKey: `payout_processed:${result.id}`,
       });
     }
 
-    res.status(200).json({ message: 'Liquidación completada con éxito', data: result });
+    res.status(200).json({
+      message: 'Liquidación completada con éxito',
+      payout_id: result.id,
+      data: result,
+    });
   } catch (error: any) {
     if (error.code === 'P2002') {
       res.status(409).json({ error: 'La referencia de transacción ya ha sido procesada.' });
@@ -207,19 +217,20 @@ export const getPayoutHistory = async (req: Request, res: Response): Promise<voi
       orderBy: { created_at: 'desc' },
       include: {
         seller: {
-          select: { first_name: true, last_name: true }
-        }
-      }
+          select: { first_name: true, last_name: true },
+        },
+      },
     });
 
-    const formattedPayouts = rawPayouts.map(p => ({
+    const formattedPayouts = rawPayouts.map((p) => ({
       id: p.id,
       seller_id: p.seller_id,
       seller_name: p.seller ? `${p.seller.first_name} ${p.seller.last_name}`.trim() : 'Vendedor Desconocido',
       total_amount: Number(p.total_amount),
       transaction_ref: p.transaction_ref,
+      document_url: p.document_url,
       status: p.status,
-      created_at: p.created_at
+      created_at: p.created_at,
     }));
 
     res.status(200).json({ data: formattedPayouts });
@@ -378,7 +389,7 @@ export const getMyPayouts = async (req: Request, res: Response): Promise<void> =
 
     const sellerProfile = await req.prisma.sellerProfile.findUnique({
       where: { user_id: userId },
-      select: { id: true }
+      select: { id: true },
     });
 
     if (!sellerProfile) {
@@ -391,23 +402,121 @@ export const getMyPayouts = async (req: Request, res: Response): Promise<void> =
       orderBy: { created_at: 'desc' },
       include: {
         _count: {
-          select: { commissions: true }
-        }
-      }
+          select: { commissions: true },
+        },
+      },
     });
 
     const formattedPayouts = payouts.map((p) => ({
       id: p.id,
       total_amount: Number(p.total_amount),
       transaction_ref: p.transaction_ref,
+      document_url: p.document_url,
       status: p.status,
       commissions_count: p._count.commissions,
-      created_at: p.created_at
+      created_at: p.created_at,
     }));
 
     res.status(200).json({ data: formattedPayouts });
   } catch (error) {
     console.error('[Commissions] Error al obtener liquidaciones del vendedor:', error);
     res.status(500).json({ error: 'Error interno al consultar tu historial de pagos.' });
+  }
+};
+
+export const requestPayoutDocumentUpload = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    if (!R2Service.isConfigured()) {
+      res.status(503).json({
+        error: 'El almacenamiento Cloudflare R2 no está configurado en el servidor.',
+      });
+      return;
+    }
+
+    const id = req.params.id as string;
+    const { contentType, fileSize } = req.body as {
+      contentType?: string;
+      fileSize?: number;
+    };
+
+    if (contentType !== 'application/pdf') {
+      res.status(400).json({
+        error: 'Solo se permiten archivos en formato PDF (application/pdf).',
+      });
+      return;
+    }
+
+    const parsedSize = Number(fileSize);
+    if (!Number.isFinite(parsedSize) || parsedSize <= 0 || parsedSize > MAX_PDF_SIZE_BYTES) {
+      res.status(400).json({
+        error: 'El tamaño del PDF debe ser mayor a 0 bytes y no superar los 10 MB.',
+      });
+      return;
+    }
+
+    const payout = await req.prisma.payout.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+
+    if (!payout) {
+      res.status(404).json({ error: 'La liquidación especificada no existe.' });
+      return;
+    }
+
+    const now = new Date();
+    const year = now.getUTCFullYear();
+    const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const storageKey = `payout-receipts/${year}/${month}/${randomUUID()}.pdf`;
+
+    const { uploadUrl, publicUrl } = await R2Service.createPresignedUploadUrl({
+      storageKey,
+      contentType: 'application/pdf',
+      contentLength: parsedSize,
+    });
+
+    res.status(201).json({
+      uploadUrl,
+      publicUrl,
+      storageKey,
+    });
+  } catch (error) {
+    console.error('[Commissions.requestPayoutDocumentUpload] Error:', error);
+    res.status(500).json({ error: 'No se pudo generar la URL de subida del comprobante PDF.' });
+  }
+};
+
+export const attachPayoutDocument = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const { document_url } = req.body as { document_url?: string };
+
+    if (!document_url || typeof document_url !== 'string') {
+      res.status(400).json({ error: 'La URL del comprobante PDF es obligatoria.' });
+      return;
+    }
+
+    const updated = await req.prisma.payout.update({
+      where: { id },
+      data: { document_url: document_url.trim() },
+    });
+
+    res.status(200).json({
+      message: 'Comprobante PDF adjuntado correctamente.',
+      document_url: updated.document_url,
+    });
+  } catch (error: any) {
+    if (error.code === 'P2025') {
+      res.status(404).json({ error: 'La liquidación no existe.' });
+      return;
+    }
+    console.error('[Commissions.attachPayoutDocument] Error:', error);
+    res.status(500).json({ error: 'Error interno al vincular el comprobante PDF.' });
   }
 };

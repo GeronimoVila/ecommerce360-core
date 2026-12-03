@@ -274,6 +274,9 @@ export const createCheckoutIntent = async (req: Request, res: Response): Promise
                                     city: String(shipping.city || '').trim(),
                                     province: String(shipping.province || '').trim(),
                                     postalCode: normalizedPostalCode,
+                                    preferredTimeSlot: shipping.preferredTimeSlot
+                                        ? String(shipping.preferredTimeSlot).trim()
+                                        : 'INDISTINTO',
                                     notes: shipping.notes ? String(shipping.notes).trim() : null,
                                 }
                               : {
@@ -442,7 +445,7 @@ export const createCheckoutIntent = async (req: Request, res: Response): Promise
                 message: isTransfer
                     ? `Tu orden por $${Number(draftOrder.total_amount).toFixed(2)} fue registrada y tu stock quedó reservado por 7 días. Aguardamos la acreditación de tu transferencia.`
                     : `Tu orden por $${Number(draftOrder.total_amount).toFixed(2)} está pendiente de confirmación de pago.`,
-                actionUrl: `/orders/${draftOrder.id}`,
+                actionUrl: `/mis-compras?orderId=${draftOrder.id}`,
                 metadata: {
                     order_id: draftOrder.id,
                     total_amount: Number(draftOrder.total_amount),
@@ -505,7 +508,7 @@ export const receiveMpWebhook = async (req: Request, res: Response): Promise<Res
                         type: NotificationType.PAYMENT_ACTION_REQUIRED,
                         title: 'Tu pago no pudo procesarse',
                         message: `El pago de tu pedido #${failedOrder.id.slice(0, 8).toUpperCase()} fue rechazado. Reintenta con otro medio de pago.`,
-                        actionUrl: `/orders/${failedOrder.id}`,
+                        actionUrl: `/mis-compras?orderId=${failedOrder.id}`,
                         metadata: {
                             order_id: failedOrder.id,
                             gateway: 'MP',
@@ -673,7 +676,7 @@ export const receiveMpWebhook = async (req: Request, res: Response): Promise<Res
                 type: NotificationType.ORDER_PAID,
                 title: '¡Pago aprobado!',
                 message: `Confirmamos el pago de tu pedido #${order.id.slice(0, 8).toUpperCase()} por $${Number(order.total_amount).toFixed(2)}. Ya estamos preparando tu compra.`,
-                actionUrl: `/orders/${order.id}`,
+                actionUrl: `/mis-compras?orderId=${order.id}`,
                 metadata: {
                     order_id: order.id,
                     amount: Number(order.total_amount),

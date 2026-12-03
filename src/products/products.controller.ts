@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { RedisService } from '../redis/redis.service';
 import { PricingEngine } from './pricing.engine';
 import { triggerB2CRevalidation } from '../utils/revalidate.util';
+import { getEffectiveAttributesForCategory } from '../categories/categories.controller';
 
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -25,6 +26,7 @@ const PRODUCT_IMAGES_SELECT = {
 
 export interface TechnicalSpecItem {
   key: string;
+  attr_key?: string;
   value: string;
 }
 
@@ -36,6 +38,14 @@ interface ComboPartStockInfo {
     physical_stock: number;
     is_active?: boolean;
   };
+}
+
+function normalizeComparable(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 }
 
 function sanitizeDescription(raw: unknown): string | null {
@@ -51,13 +61,69 @@ function sanitizeTechnicalSpecs(raw: unknown): TechnicalSpecItem[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const key = String((item as any).key ?? '').trim();
+    const attrKey = String((item as any).attr_key ?? '').trim();
     const value = String((item as any).value ?? '').trim();
     if (key && value) {
-      cleaned.push({ key, value });
+      cleaned.push({
+        key,
+        ...(attrKey ? { attr_key: attrKey } : {}),
+        value
+      });
     }
   }
 
   return cleaned;
+}
+
+async function validateCategoryAttributesForProduct(
+  prismaClient: any,
+  categoryId: string,
+  specs: TechnicalSpecItem[]
+): Promise<{ valid: boolean; error?: string }> {
+  const effectiveAttrs = await getEffectiveAttributesForCategory(prismaClient, categoryId);
+  if (effectiveAttrs.length === 0) return { valid: true };
+
+  for (const attr of effectiveAttrs) {
+    const matchedSpec = specs.find(
+      (s) =>
+        (s.attr_key && normalizeComparable(s.attr_key) === normalizeComparable(attr.key)) ||
+        normalizeComparable(s.key) === normalizeComparable(attr.name) ||
+        normalizeComparable(s.key) === normalizeComparable(attr.key)
+    );
+
+    if (attr.is_required && (!matchedSpec || !matchedSpec.value.trim())) {
+      return {
+        valid: false,
+        error: `El atributo "${attr.name}" es obligatorio para esta categoría.`
+      };
+    }
+
+    if (matchedSpec && matchedSpec.value.trim()) {
+      if (attr.data_type === 'NUMBER') {
+        const numericVal = Number(matchedSpec.value.replace(',', '.'));
+        if (!Number.isFinite(numericVal)) {
+          return {
+            valid: false,
+            error: `El atributo "${attr.name}" debe ser un valor numérico.`
+          };
+        }
+      }
+
+      if (attr.data_type === 'SELECT' && Array.isArray(attr.options) && attr.options.length > 0) {
+        const isAllowedOption = attr.options.some(
+          (opt: string) => normalizeComparable(opt) === normalizeComparable(matchedSpec.value)
+        );
+        if (!isAllowedOption) {
+          return {
+            valid: false,
+            error: `El valor "${matchedSpec.value}" no es válido para "${attr.name}". Opciones permitidas: ${attr.options.join(', ')}.`
+          };
+        }
+      }
+    }
+  }
+
+  return { valid: true };
 }
 
 function computeVirtualStockFromParts(parts?: ComboPartStockInfo[]): number {
@@ -206,31 +272,41 @@ async function validateLeafCategory(
   return { valid: true };
 }
 
+async function resolveTargetCategory(
+  prismaClient: any,
+  categoryId?: string,
+  categorySlug?: string
+) {
+  if (!categoryId && !categorySlug) return null;
+
+  if (categoryId) {
+    if (!UUID_REGEX.test(categoryId)) return undefined;
+    const cat = await prismaClient.category.findUnique({
+      where: { id: categoryId },
+      select: { id: true, name: true, slug: true, path: true, is_active: true }
+    });
+    return cat || undefined;
+  }
+
+  if (categorySlug) {
+    const cat = await prismaClient.category.findUnique({
+      where: { slug: categorySlug },
+      select: { id: true, name: true, slug: true, path: true, is_active: true }
+    });
+    return cat || undefined;
+  }
+
+  return null;
+}
+
 async function buildCategoryWhereFilter(
   prismaClient: any,
   categoryId?: string,
   categorySlug?: string
 ): Promise<Prisma.ProductWhereInput | null> {
-  if (!categoryId && !categorySlug) return null;
-
-  let targetCategory = null;
-
-  if (categoryId) {
-    if (!UUID_REGEX.test(categoryId)) {
-      return { id: '00000000-0000-0000-0000-000000000000' };
-    }
-    targetCategory = await prismaClient.category.findUnique({
-      where: { id: categoryId },
-      select: { path: true, is_active: true }
-    });
-  } else if (categorySlug) {
-    targetCategory = await prismaClient.category.findUnique({
-      where: { slug: categorySlug },
-      select: { path: true, is_active: true }
-    });
-  }
-
-  if (!targetCategory) {
+  const targetCategory = await resolveTargetCategory(prismaClient, categoryId, categorySlug);
+  if (targetCategory === null) return null;
+  if (targetCategory === undefined) {
     return { id: '00000000-0000-0000-0000-000000000000' };
   }
 
@@ -239,6 +315,61 @@ async function buildCategoryWhereFilter(
       path: { startsWith: targetCategory.path }
     }
   };
+}
+
+function parseAttributeQueryFilters(query: Record<string, any>): Record<string, string[]> {
+  const filters: Record<string, string[]> = {};
+
+  for (const [paramKey, rawVal] of Object.entries(query)) {
+    if (!paramKey.startsWith('attr_')) continue;
+    const attrKey = normalizeComparable(paramKey.slice(5));
+    if (!attrKey || rawVal === undefined || rawVal === null) continue;
+
+    const values = (Array.isArray(rawVal) ? rawVal.join(',') : String(rawVal))
+      .split(',')
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+    if (values.length > 0) {
+      filters[attrKey] = values;
+    }
+  }
+
+  return filters;
+}
+
+function productMatchesAttributeFilters(
+  productSpecs: unknown,
+  activeFilters: Record<string, string[]>,
+  attrNameToKeyMap: Map<string, string>
+): boolean {
+  const filterEntries = Object.entries(activeFilters);
+  if (filterEntries.length === 0) return true;
+
+  const specsArray = Array.isArray(productSpecs) ? productSpecs : [];
+  if (specsArray.length === 0) return false;
+
+  const normalizedProductSpecs = specsArray.map((item: any) => {
+    const rawKey = normalizeComparable(item?.attr_key || item?.key);
+    const resolvedKey = attrNameToKeyMap.get(rawKey) || rawKey;
+    return {
+      key: resolvedKey,
+      rawKey: normalizeComparable(item?.key),
+      value: normalizeComparable(item?.value),
+    };
+  });
+
+  for (const [filterKey, allowedValues] of filterEntries) {
+    const normalizedAllowed = allowedValues.map(normalizeComparable);
+    const matchesThisFilter = normalizedProductSpecs.some(
+      (spec) =>
+        (spec.key === filterKey || spec.rawKey === filterKey) &&
+        normalizedAllowed.includes(spec.value)
+    );
+    if (!matchesThisFilter) return false;
+  }
+
+  return true;
 }
 
 export const createProduct = async (req: Request, res: Response): Promise<void> => {
@@ -274,13 +405,20 @@ export const createProduct = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const cost = parseFloat(purchase_cost);
-    const vat = parseFloat(vat_rate) / 100;
-    const margin = parseFloat(profit_margin) / 100;
-
-    const costWithVat = cost * (1 + vat);
-    const calculatedBasePrice = costWithVat * (1 + margin);
     const cleanSpecs = sanitizeTechnicalSpecs(technical_specs);
+    const attrCheck = await validateCategoryAttributesForProduct(req.prisma, category_id, cleanSpecs);
+    if (!attrCheck.valid) {
+      res.status(400).json({ error: attrCheck.error });
+      return;
+    }
+
+    const cost = parseFloat(purchase_cost) || 0;
+    const tax = (parseFloat(vat_rate) || 0) / 100;
+    const margin = (parseFloat(profit_margin) || 0) / 100;
+    const commission = (parseFloat(commission_rate) || 0) / 100;
+
+    const priceBeforeCommission = cost * (1 + tax) * (1 + margin);
+    const calculatedBasePrice = priceBeforeCommission * (1 + commission);
 
     const newProduct = await req.prisma.product.create({
       data: {
@@ -290,11 +428,11 @@ export const createProduct = async (req: Request, res: Response): Promise<void> 
         technical_specs:
           cleanSpecs.length > 0 ? (cleanSpecs as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
         purchase_cost: new Prisma.Decimal(cost),
-        vat_rate: new Prisma.Decimal(vat_rate),
-        profit_margin: new Prisma.Decimal(profit_margin),
+        vat_rate: new Prisma.Decimal(vat_rate ?? 0),
+        profit_margin: new Prisma.Decimal(profit_margin ?? 0),
         base_price: new Prisma.Decimal(calculatedBasePrice.toFixed(2)),
-        physical_stock: parseInt(physical_stock, 10),
-        commission_rate: new Prisma.Decimal(commission_rate),
+        physical_stock: parseInt(physical_stock, 10) || 0,
+        commission_rate: new Prisma.Decimal(commission_rate ?? 0),
         category_id
       },
       include: {
@@ -355,17 +493,7 @@ export const updateProduct = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const dataToUpdate: Prisma.ProductUpdateInput = {};
-
-    if (normalizedSku !== undefined) dataToUpdate.sku = normalizedSku;
-    if (normalizedName !== undefined) dataToUpdate.name = normalizedName;
-    if (description !== undefined) dataToUpdate.description = sanitizeDescription(description);
-    if (technical_specs !== undefined) {
-      const cleanSpecs = sanitizeTechnicalSpecs(technical_specs);
-      dataToUpdate.technical_specs =
-        cleanSpecs.length > 0 ? (cleanSpecs as unknown as Prisma.InputJsonValue) : Prisma.JsonNull;
-    }
-    if (is_active !== undefined) dataToUpdate.is_active = Boolean(is_active);
+    const targetCategoryId = category_id ?? existingProduct.category_id;
 
     if (category_id !== undefined) {
       const categoryCheck = await validateLeafCategory(req.prisma, category_id);
@@ -373,15 +501,51 @@ export const updateProduct = async (req: Request, res: Response): Promise<void> 
         res.status(400).json({ error: categoryCheck.error });
         return;
       }
+    }
+
+    const effectiveSpecs =
+      technical_specs !== undefined
+        ? sanitizeTechnicalSpecs(technical_specs)
+        : sanitizeTechnicalSpecs(existingProduct.technical_specs);
+
+    if (technical_specs !== undefined || category_id !== undefined) {
+      const attrCheck = await validateCategoryAttributesForProduct(
+        req.prisma,
+        targetCategoryId,
+        effectiveSpecs
+      );
+      if (!attrCheck.valid) {
+        res.status(400).json({ error: attrCheck.error });
+        return;
+      }
+    }
+
+    const dataToUpdate: Prisma.ProductUpdateInput = {};
+
+    if (normalizedSku !== undefined) dataToUpdate.sku = normalizedSku;
+    if (normalizedName !== undefined) dataToUpdate.name = normalizedName;
+    if (description !== undefined) dataToUpdate.description = sanitizeDescription(description);
+    if (technical_specs !== undefined) {
+      dataToUpdate.technical_specs =
+        effectiveSpecs.length > 0 ? (effectiveSpecs as unknown as Prisma.InputJsonValue) : Prisma.JsonNull;
+    }
+    if (is_active !== undefined) dataToUpdate.is_active = Boolean(is_active);
+    if (category_id !== undefined) {
       dataToUpdate.category = { connect: { id: category_id } };
     }
 
-    if (purchase_cost !== undefined || vat_rate !== undefined || profit_margin !== undefined) {
-      const cost = parseFloat(purchase_cost ?? existingProduct.purchase_cost.toString());
-      const vat = parseFloat(vat_rate ?? existingProduct.vat_rate.toString()) / 100;
-      const margin = parseFloat(profit_margin ?? existingProduct.profit_margin.toString()) / 100;
+    if (
+      purchase_cost !== undefined ||
+      vat_rate !== undefined ||
+      profit_margin !== undefined ||
+      commission_rate !== undefined
+    ) {
+      const cost = parseFloat(purchase_cost ?? existingProduct.purchase_cost.toString()) || 0;
+      const tax = (parseFloat(vat_rate ?? existingProduct.vat_rate.toString()) || 0) / 100;
+      const margin = (parseFloat(profit_margin ?? existingProduct.profit_margin.toString()) || 0) / 100;
+      const commission = (parseFloat(commission_rate ?? existingProduct.commission_rate.toString()) || 0) / 100;
 
-      const calculatedBasePrice = cost * (1 + vat) * (1 + margin);
+      const calculatedBasePrice = cost * (1 + tax) * (1 + margin) * (1 + commission);
       dataToUpdate.base_price = new Prisma.Decimal(calculatedBasePrice.toFixed(2));
     }
 
@@ -469,6 +633,7 @@ export const getProducts = async (req: Request, res: Response): Promise<void> =>
         sku: true,
         name: true,
         description: true,
+        technical_specs: true,
         base_price: true,
         physical_stock: true,
         is_combo: true,
@@ -657,6 +822,13 @@ export const createCombo = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
+    const cleanSpecs = sanitizeTechnicalSpecs(technical_specs);
+    const attrCheck = await validateCategoryAttributesForProduct(req.prisma, category_id, cleanSpecs);
+    if (!attrCheck.valid) {
+      res.status(400).json({ error: attrCheck.error });
+      return;
+    }
+
     if (!parts || !Array.isArray(parts) || parts.length === 0) {
       res.status(400).json({ error: 'Un combo debe contener al menos un componente.' });
       return;
@@ -709,7 +881,6 @@ export const createCombo = async (req: Request, res: Response): Promise<void> =>
     }
 
     const calculatedInitialStock = minVirtualStock === Infinity ? 0 : minVirtualStock;
-    const cleanSpecs = sanitizeTechnicalSpecs(technical_specs);
 
     const newCombo = await req.prisma.$transaction(async (tx) => {
       return await tx.product.create({
@@ -822,10 +993,29 @@ export const updateCombo = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
+    const targetCategoryId = category_id ?? existingCombo.category_id;
+
     if (category_id !== undefined) {
       const categoryCheck = await validateLeafCategory(req.prisma, category_id);
       if (!categoryCheck.valid) {
         res.status(400).json({ error: categoryCheck.error });
+        return;
+      }
+    }
+
+    const effectiveSpecs =
+      technical_specs !== undefined
+        ? sanitizeTechnicalSpecs(technical_specs)
+        : sanitizeTechnicalSpecs(existingCombo.technical_specs);
+
+    if (technical_specs !== undefined || category_id !== undefined) {
+      const attrCheck = await validateCategoryAttributesForProduct(
+        req.prisma,
+        targetCategoryId,
+        effectiveSpecs
+      );
+      if (!attrCheck.valid) {
+        res.status(400).json({ error: attrCheck.error });
         return;
       }
     }
@@ -869,7 +1059,6 @@ export const updateCombo = async (req: Request, res: Response): Promise<void> =>
     }
 
     const calculatedVirtualStock = minVirtualStock === Infinity ? 0 : minVirtualStock;
-    const cleanSpecs = technical_specs !== undefined ? sanitizeTechnicalSpecs(technical_specs) : undefined;
 
     const updatedCombo = await req.prisma.$transaction(async (tx) => {
       await tx.comboItem.deleteMany({
@@ -882,9 +1071,9 @@ export const updateCombo = async (req: Request, res: Response): Promise<void> =>
           ...(normalizedSku !== undefined && { sku: normalizedSku }),
           ...(normalizedName !== undefined && { name: normalizedName }),
           ...(description !== undefined && { description: sanitizeDescription(description) }),
-          ...(cleanSpecs !== undefined && {
+          ...(technical_specs !== undefined && {
             technical_specs:
-              cleanSpecs.length > 0 ? (cleanSpecs as unknown as Prisma.InputJsonValue) : Prisma.JsonNull
+              effectiveSpecs.length > 0 ? (effectiveSpecs as unknown as Prisma.InputJsonValue) : Prisma.JsonNull
           }),
           ...(base_price !== undefined && { base_price: new Prisma.Decimal(base_price) }),
           ...(commission_rate !== undefined && { commission_rate: new Prisma.Decimal(commission_rate) }),
@@ -969,6 +1158,7 @@ export const getAdminCatalog = async (req: Request, res: Response): Promise<void
         sku: true,
         name: true,
         description: true,
+        technical_specs: true,
         base_price: true,
         physical_stock: true,
         is_combo: true,
@@ -1034,108 +1224,270 @@ export const getAdminCatalog = async (req: Request, res: Response): Promise<void
   }
 };
 
-export const getStorefrontCatalog = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const skip = (page - 1) * limit;
+async function queryFilteredStorefrontProducts(query: Record<string, any>) {
+  const whereClause: Prisma.ProductWhereInput = { is_active: true };
 
-    const whereClause: Prisma.ProductWhereInput = { is_active: true };
+  const searchQuery = typeof query.search === 'string' ? query.search.trim() : '';
+  if (searchQuery) {
+    whereClause.OR = [
+      { name: { contains: searchQuery, mode: 'insensitive' } },
+      { sku: { contains: searchQuery, mode: 'insensitive' } },
+      { description: { contains: searchQuery, mode: 'insensitive' } },
+    ];
+  }
 
-    const searchQuery = typeof req.query.search === 'string' ? req.query.search.trim() : '';
-    if (searchQuery) {
-      whereClause.OR = [
-        { name: { contains: searchQuery, mode: 'insensitive' } },
-        { sku: { contains: searchQuery, mode: 'insensitive' } },
-        { description: { contains: searchQuery, mode: 'insensitive' } },
-      ];
-    }
+  if (query.is_combo === 'true') {
+    whereClause.is_combo = true;
+  }
 
-    if (req.query.is_combo === 'true') {
-      whereClause.is_combo = true;
-    }
+  const minPrice = query.min_price !== undefined ? Number(query.min_price) : NaN;
+  const maxPrice = query.max_price !== undefined ? Number(query.max_price) : NaN;
+  if (Number.isFinite(minPrice) || Number.isFinite(maxPrice)) {
+    whereClause.base_price = {
+      ...(Number.isFinite(minPrice) ? { gte: new Prisma.Decimal(minPrice) } : {}),
+      ...(Number.isFinite(maxPrice) ? { lte: new Prisma.Decimal(maxPrice) } : {}),
+    };
+  }
 
-    const categoryFilter = await buildCategoryWhereFilter(
-      prismaGlobal,
-      req.query.category_id as string | undefined,
-      req.query.category_slug as string | undefined
-    );
-    if (categoryFilter) {
-      Object.assign(whereClause, categoryFilter);
-    }
+  const targetCategory = await resolveTargetCategory(
+    prismaGlobal,
+    query.category_id as string | undefined,
+    query.category_slug as string | undefined
+  );
 
-    const products = await prismaGlobal.product.findMany({
-      where: whereClause,
-      skip,
-      take: limit,
-      select: {
-        id: true,
-        sku: true,
-        name: true,
-        base_price: true,
-        physical_stock: true,
-        is_combo: true,
-        category_id: true,
-        category: { select: CATEGORY_SELECT },
-        images: {
-          orderBy: { position: 'asc' },
-          select: PRODUCT_IMAGES_SELECT
-        },
-        combo_parts: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                sku: true,
-                name: true,
-                physical_stock: true,
-                is_active: true
-              }
+  if (targetCategory === undefined) {
+    return {
+      targetCategory: null,
+      effectiveAttributes: [],
+      products: [] as any[],
+    };
+  }
+
+  if (targetCategory) {
+    whereClause.category = {
+      path: { startsWith: targetCategory.path }
+    };
+  }
+
+  const effectiveAttributes = targetCategory
+    ? await getEffectiveAttributesForCategory(prismaGlobal, targetCategory.id)
+    : [];
+
+  const attrNameToKeyMap = new Map<string, string>();
+  for (const attr of effectiveAttributes) {
+    attrNameToKeyMap.set(normalizeComparable(attr.name), attr.key);
+    attrNameToKeyMap.set(normalizeComparable(attr.key), attr.key);
+  }
+
+  const sort = typeof query.sort === 'string' ? query.sort : 'newest';
+  const orderBy: Prisma.ProductOrderByWithRelationInput =
+    sort === 'price_asc'
+      ? { base_price: 'asc' }
+      : sort === 'price_desc'
+      ? { base_price: 'desc' }
+      : { created_at: 'desc' };
+
+  const rawProducts = await prismaGlobal.product.findMany({
+    where: whereClause,
+    orderBy,
+    select: {
+      id: true,
+      sku: true,
+      name: true,
+      technical_specs: true,
+      base_price: true,
+      physical_stock: true,
+      is_combo: true,
+      category_id: true,
+      category: { select: CATEGORY_SELECT },
+      images: {
+        orderBy: { position: 'asc' },
+        select: PRODUCT_IMAGES_SELECT
+      },
+      combo_parts: {
+        include: {
+          product: {
+            select: {
+              id: true,
+              sku: true,
+              name: true,
+              physical_stock: true,
+              is_active: true
             }
           }
         }
       }
-    });
+    }
+  });
 
-    const comboIds = products.filter(p => p.is_combo).map(p => p.id);
-    const comboStocks = comboIds.length > 0
-      ? await RedisService.getMultipleComboStocks(comboIds)
-      : {};
+  const comboIds = rawProducts.filter((p) => p.is_combo).map((p) => p.id);
+  const comboStocks =
+    comboIds.length > 0 ? await RedisService.getMultipleComboStocks(comboIds) : {};
 
-    const hydratedProducts = await Promise.all(
-      products.map(async (product) => {
-        const parts = product.combo_parts || [];
+  const hydratedProducts = await Promise.all(
+    rawProducts.map(async (product) => {
+      const parts = product.combo_parts || [];
+      if (product.is_combo) {
+        const virtualStock = await resolveAndSyncComboStock(
+          product.id,
+          parts,
+          comboStocks[product.id]
+        );
+        return {
+          ...product,
+          combo_parts: parts,
+          physical_stock: virtualStock
+        };
+      }
+      return product;
+    })
+  );
 
-        if (product.is_combo) {
-          const virtualStock = await resolveAndSyncComboStock(
-            product.id,
-            parts,
-            comboStocks[product.id]
-          );
-          return {
-            ...product,
-            combo_parts: parts,
-            physical_stock: virtualStock
-          };
-        }
-        return product;
-      })
-    );
+  const availableProducts = hydratedProducts.filter((p) => p.physical_stock > 0);
+  const activeAttrFilters = parseAttributeQueryFilters(query);
 
-    const availableProducts = hydratedProducts.filter(p => p.physical_stock > 0);
+  const filteredProducts = availableProducts.filter((product) =>
+    productMatchesAttributeFilters(product.technical_specs, activeAttrFilters, attrNameToKeyMap)
+  );
+
+  return {
+    targetCategory,
+    effectiveAttributes,
+    baseAvailableProducts: availableProducts,
+    products: filteredProducts,
+  };
+}
+
+export const getStorefrontCatalog = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page as string) || 1);
+    const limit = Math.max(1, parseInt(req.query.limit as string) || 20);
+    const skip = (page - 1) * limit;
+
+    const { products } = await queryFilteredStorefrontProducts(req.query);
+
+    const total = products.length;
+    const paginated = products.slice(skip, skip + limit);
 
     const activeRules = await RedisService.getActivePaymentRules();
-    const finalProducts = PricingEngine.applyDynamicPricing(availableProducts, activeRules);
-
-    const total = await prismaGlobal.product.count({ where: whereClause });
+    const finalProducts = PricingEngine.applyDynamicPricing(paginated, activeRules);
 
     res.status(200).json({
       data: finalProducts,
-      meta: { total, page, limit, totalPages: Math.ceil(total / limit) }
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      }
     });
   } catch (error) {
     console.error('[ProductsController] Error en getStorefrontCatalog:', error);
     res.status(500).json({ error: 'Error al cargar la vitrina pública' });
+  }
+};
+
+export const getStorefrontFacets = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const {
+      targetCategory,
+      effectiveAttributes,
+      baseAvailableProducts = [],
+      products: currentlyMatchedProducts,
+    } = await queryFilteredStorefrontProducts(req.query);
+
+    const activeAttrFilters = parseAttributeQueryFilters(req.query);
+
+    const attrNameToKeyMap = new Map<string, string>();
+    for (const attr of effectiveAttributes) {
+      attrNameToKeyMap.set(normalizeComparable(attr.name), attr.key);
+      attrNameToKeyMap.set(normalizeComparable(attr.key), attr.key);
+    }
+
+    const filterableAttributes = effectiveAttributes.filter((attr: any) => attr.is_filterable);
+
+    const facets = filterableAttributes
+      .map((attr: any) => {
+        const otherFilters: Record<string, string[]> = {};
+        for (const [k, vals] of Object.entries(activeAttrFilters)) {
+          if (k !== attr.key) {
+            otherFilters[k] = vals;
+          }
+        }
+
+        const candidateProducts = baseAvailableProducts.filter((p) =>
+          productMatchesAttributeFilters(p.technical_specs, otherFilters, attrNameToKeyMap)
+        );
+
+        const valueCounts = new Map<string, { value: string; count: number }>();
+
+        for (const product of candidateProducts) {
+          const specsArray = Array.isArray(product.technical_specs)
+            ? (product.technical_specs as Array<{ key?: unknown; attr_key?: unknown; value?: unknown }>)
+            : [];
+          const matched = specsArray.find((s) => {
+            if (!s || typeof s !== 'object') return false;
+            const rawKey = normalizeComparable(s.attr_key || s.key);
+            const resolvedKey = attrNameToKeyMap.get(rawKey) || rawKey;
+            return resolvedKey === attr.key || rawKey === attr.key;
+          });
+
+          if (!matched || matched.value === undefined || matched.value === null) continue;
+          const displayVal = String(matched.value).trim();
+          const normVal = normalizeComparable(displayVal);
+          if (!normVal) continue;
+
+          const existing = valueCounts.get(normVal);
+          if (existing) {
+            existing.count += 1;
+          } else {
+            valueCounts.set(normVal, { value: displayVal, count: 1 });
+          }
+        }
+
+        const options = Array.from(valueCounts.values()).sort((a, b) => {
+          if (attr.data_type === 'NUMBER') {
+            const numA = Number(a.value.replace(',', '.'));
+            const numB = Number(b.value.replace(',', '.'));
+            if (Number.isFinite(numA) && Number.isFinite(numB)) return numA - numB;
+          }
+          return a.value.localeCompare(b.value, 'es');
+        });
+
+        return {
+          id: attr.id,
+          key: attr.key,
+          name: attr.name,
+          data_type: attr.data_type,
+          unit: attr.unit,
+          options,
+        };
+      })
+      .filter((facet: any) => facet.options.length > 0);
+
+    let minPrice = Infinity;
+    let maxPrice = 0;
+    for (const product of currentlyMatchedProducts) {
+      const price = Number(product.base_price) || 0;
+      if (price < minPrice) minPrice = price;
+      if (price > maxPrice) maxPrice = price;
+    }
+
+    res.status(200).json({
+      category: targetCategory
+        ? { id: targetCategory.id, name: targetCategory.name, slug: targetCategory.slug }
+        : null,
+      total_products: currentlyMatchedProducts.length,
+      price_range: {
+        min: minPrice === Infinity ? 0 : minPrice,
+        max: maxPrice,
+      },
+      attributes: facets,
+      facets,
+    });
+  } catch (error) {
+    console.error('[ProductsController] Error en getStorefrontFacets:', error);
+    res.status(500).json({ error: 'Error al calcular los filtros disponibles' });
   }
 };
 
