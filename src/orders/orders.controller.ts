@@ -41,6 +41,60 @@ function resolveShipmentLogisticsStatus(
     return 'PENDING_SCHEDULE';
 }
 
+function formatCustomerCreditPlan(creditPlan: any) {
+    if (!creditPlan) return null;
+
+    let paidTotal = 0;
+    let pendingTotal = 0;
+    let paidCount = 0;
+    let overdueCount = 0;
+
+    const installments = (creditPlan.installments || []).map((inst: any) => {
+        const amount = Number(inst.amount);
+        const paidAmount = inst.paid_amount != null ? Number(inst.paid_amount) : null;
+
+        if (inst.status === 'PAID') {
+            paidTotal += paidAmount ?? amount;
+            paidCount += 1;
+        } else if (inst.status === 'PENDING' || inst.status === 'OVERDUE') {
+            pendingTotal += amount;
+            if (inst.status === 'OVERDUE') overdueCount += 1;
+        }
+
+        return {
+            id: inst.id,
+            installment_number: inst.installment_number,
+            amount,
+            due_date: inst.due_date,
+            status: inst.status,
+            paid_at: inst.paid_at,
+            paid_amount: paidAmount,
+            collection_method: inst.collection_method,
+            transaction_ref: inst.transaction_ref,
+            receipt_url: inst.receipt_url,
+        };
+    });
+
+    return {
+        id: creditPlan.id,
+        status: creditPlan.status,
+        base_order_amount: Number(creditPlan.base_order_amount),
+        down_payment: Number(creditPlan.down_payment),
+        down_payment_method: creditPlan.down_payment_method,
+        financed_principal: Number(creditPlan.financed_principal),
+        applied_coefficient: Number(creditPlan.applied_coefficient),
+        total_financed: Number(creditPlan.total_financed),
+        paid_total: Math.round(paidTotal * 100) / 100,
+        pending_total: Math.round(pendingTotal * 100) / 100,
+        installments_count: creditPlan.installments_count,
+        paid_count: paidCount,
+        overdue_count: overdueCount,
+        notes: creditPlan.notes,
+        created_at: creditPlan.created_at,
+        installments,
+    };
+}
+
 const SELLER_ALLOWED_TRANSITIONS: Partial<Record<OrderStatus, OrderStatus[]>> = {
     PAID: ['SHIPPED', 'DELIVERED'],
     SHIPPED: ['DELIVERED']
@@ -1086,6 +1140,28 @@ export const updateOrderStatus = async (req: Request, res: Response): Promise<vo
                         });
                         canceledCommissionsCount = canceledCommissions.count;
                     }
+
+                    if (order.payment_method === 'CREDITO_CASA') {
+                        const creditPlan = await tx.creditPlan.findUnique({
+                            where: { order_id: orderId },
+                            select: { id: true }
+                        });
+
+                        if (creditPlan) {
+                            await tx.creditPlan.update({
+                                where: { id: creditPlan.id },
+                                data: { status: 'CANCELED' }
+                            });
+
+                            await tx.creditInstallment.updateMany({
+                                where: {
+                                    credit_plan_id: creditPlan.id,
+                                    status: { in: ['PENDING', 'OVERDUE'] }
+                                },
+                                data: { status: 'CANCELED' }
+                            });
+                        }
+                    }
                 }
 
                 return updateResult.count;
@@ -1362,6 +1438,13 @@ export const getMyOrders = async (req: Request, res: Response): Promise<void> =>
                             ref_code: true
                         }
                     },
+                    credit_plan: {
+                        include: {
+                            installments: {
+                                orderBy: { installment_number: 'asc' }
+                            }
+                        }
+                    },
                     items: {
                         select: {
                             id: true,
@@ -1408,6 +1491,7 @@ export const getMyOrders = async (req: Request, res: Response): Promise<void> =>
                     ref_code: order.seller.ref_code
                 }
                 : null,
+            credit_plan: formatCustomerCreditPlan(order.credit_plan),
             items: order.items.map((item) => ({
                 id: item.id,
                 product_id: item.product?.id || null,
@@ -1475,6 +1559,13 @@ export const getMyOrderDetail = async (req: Request, res: Response): Promise<voi
                         ref_code: true
                     }
                 },
+                credit_plan: {
+                    include: {
+                        installments: {
+                            orderBy: { installment_number: 'asc' }
+                        }
+                    }
+                },
                 items: {
                     include: {
                         product: {
@@ -1520,6 +1611,7 @@ export const getMyOrderDetail = async (req: Request, res: Response): Promise<voi
                         ref_code: order.seller.ref_code
                     }
                     : null,
+                credit_plan: formatCustomerCreditPlan(order.credit_plan),
                 items: order.items.map((item) => ({
                     id: item.id,
                     product_id: item.product?.id || null,

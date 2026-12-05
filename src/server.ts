@@ -24,6 +24,8 @@ import notificationsRoutes from './notifications/notifications.routes';
 import couponsRoutes from './coupons/coupons.routes';
 import storefrontRoutes from './storefront/storefront.routes';
 import settingsRoutes from './settings/settings.routes';
+import creditsRoutes from './credits/credits.routes';
+import { startCreditOverdueCron } from './credits/creditOverdue.cron';
 
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
 
@@ -91,6 +93,7 @@ app.use('/api/v1/notifications', notificationsRoutes);
 app.use('/api/v1/coupons', couponsRoutes);
 app.use('/api/v1/storefront', storefrontRoutes);
 app.use('/api/v1/settings', settingsRoutes);
+app.use('/api/v1/credits', creditsRoutes);
 
 app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({ status: "Core Engine Operativo", version: "1.0.1" });
@@ -117,6 +120,7 @@ async function bootstrap() {
             startTransferExpirationCron();
             startMediaCleanupCron();
             initMediaCleanupJob();
+            startCreditOverdueCron();
         });
     } catch (error) {
         console.error("❌ Fallo crítico en infraestructura principal:", error);

@@ -4,16 +4,29 @@ import { prismaGlobal } from '../config/prisma';
 import { RedisService } from '../redis/redis.service';
 import { triggerB2CRevalidation } from '../utils/revalidate.util';
 
+const VALID_PAYMENT_METHODS = ['MP', 'MOBBEX', 'TRANSFERENCIA', 'CREDITO_CASA'];
+
 export const createPaymentRule = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { 
-      payment_method, 
-      installments, 
-      coefficient, 
-      is_global, 
-      category_id, 
-      product_id 
+    const {
+      payment_method,
+      installments,
+      coefficient,
+      is_global,
+      category_id,
+      product_id,
     } = req.body;
+
+    if (!VALID_PAYMENT_METHODS.includes(payment_method)) {
+      res.status(400).json({ error: 'Método de pago no válido.' });
+      return;
+    }
+
+    const parsedInstallments = parseInt(installments, 10) || 1;
+    if (parsedInstallments < 1 || parsedInstallments > 36) {
+      res.status(400).json({ error: 'La cantidad de cuotas debe estar entre 1 y 36.' });
+      return;
+    }
 
     const coeffNum = parseFloat(coefficient);
     if (isNaN(coeffNum) || coeffNum < 0.1 || coeffNum > 3.0) {
@@ -25,8 +38,9 @@ export const createPaymentRule = async (req: Request, res: Response): Promise<vo
     const activeTargets = targets.filter(Boolean).length;
 
     if (activeTargets !== 1) {
-      res.status(400).json({ 
-        error: 'Incoherencia jerárquica: La regla debe ser global, O asignarse a una categoría, O asignarse a un producto. Solo una opción a la vez.' 
+      res.status(400).json({
+        error:
+          'Incoherencia jerárquica: La regla debe ser global, O asignarse a una categoría, O asignarse a un producto. Solo una opción a la vez.',
       });
       return;
     }
@@ -34,13 +48,13 @@ export const createPaymentRule = async (req: Request, res: Response): Promise<vo
     const newRule = await req.prisma.paymentRule.create({
       data: {
         payment_method,
-        installments: parseInt(installments, 10) || 1,
+        installments: parsedInstallments,
         coefficient: new Prisma.Decimal(coeffNum.toFixed(4)),
         is_global: is_global || false,
         category_id: category_id || null,
         product_id: product_id || null,
-        is_active: true
-      }
+        is_active: true,
+      },
     });
 
     await RedisService.invalidatePaymentRules();
@@ -48,13 +62,12 @@ export const createPaymentRule = async (req: Request, res: Response): Promise<vo
 
     res.status(201).json({
       message: 'Regla financiera creada exitosamente.',
-      data: newRule
+      data: newRule,
     });
-
   } catch (error: any) {
     if (error.code === 'P2002') {
-      res.status(409).json({ 
-        error: 'Ya existe una regla para este método de pago, cantidad de cuotas y alcance.' 
+      res.status(409).json({
+        error: 'Ya existe una regla para este método de pago, cantidad de cuotas y alcance.',
       });
       return;
     }
@@ -70,8 +83,8 @@ export const getPaymentRules = async (req: Request, res: Response): Promise<void
       orderBy: { created_at: 'desc' },
       include: {
         category: { select: { name: true, path: true } },
-        product: { select: { sku: true, name: true } }
-      }
+        product: { select: { sku: true, name: true } },
+      },
     });
 
     res.status(200).json({ data: rules });
@@ -87,7 +100,7 @@ export const updatePaymentRule = async (req: Request, res: Response): Promise<vo
     const { coefficient, is_active } = req.body;
 
     const dataToUpdate: any = {};
-    
+
     if (coefficient !== undefined) {
       const coeffNum = parseFloat(coefficient);
       if (coeffNum < 0.1 || coeffNum > 3.0) {
@@ -103,7 +116,7 @@ export const updatePaymentRule = async (req: Request, res: Response): Promise<vo
 
     const updatedRule = await req.prisma.paymentRule.update({
       where: { id },
-      data: dataToUpdate
+      data: dataToUpdate,
     });
 
     await RedisService.invalidatePaymentRules();
@@ -111,7 +124,7 @@ export const updatePaymentRule = async (req: Request, res: Response): Promise<vo
 
     res.status(200).json({
       message: 'Regla actualizada exitosamente.',
-      data: updatedRule
+      data: updatedRule,
     });
   } catch (error: any) {
     if (error.code === 'P2025') {
@@ -128,7 +141,7 @@ export const softDeletePaymentRule = async (req: Request, res: Response): Promis
 
     const deletedRule = await req.prisma.paymentRule.update({
       where: { id },
-      data: { is_active: false }
+      data: { is_active: false },
     });
 
     await RedisService.invalidatePaymentRules();
@@ -136,7 +149,7 @@ export const softDeletePaymentRule = async (req: Request, res: Response): Promis
 
     res.status(200).json({
       message: 'Regla desactivada correctamente. Se mantendrá en el historial pero el motor la ignorará.',
-      data: deletedRule
+      data: deletedRule,
     });
   } catch (error: any) {
     if (error.code === 'P2025') res.status(404).json({ error: 'La regla no existe.' });
